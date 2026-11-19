@@ -39,6 +39,8 @@ def main():
     ap.add_argument("--json", required=True, help="test_subset.json")
     ap.add_argument("--out", required=True, help="folder for the .npy predictions")
     ap.add_argument("--steps", type=int, default=1, help="sampling steps (paper: 1; official code default: 20)")
+    ap.add_argument("--time_input", choices=["t1000", "gamma"], default="t1000",
+                    help="t1000 = official code; gamma = noise level passed the same way as in training")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--limit", type=int, default=None, help="only the first N samples (for quick tests)")
     ap.add_argument("--data_root", default=None, help="only if the images are not in /content/allclear_subset")
@@ -63,7 +65,7 @@ def main():
                 continue
             cond = batch["cond_image"][todo].to(device)
             noise = torch.randn(len(todo), 3, cond.shape[2], cond.shape[3], device=device)
-            out, _ = net.restoration(cond, y_t=noise, steps=args.steps)
+            out, _ = net.restoration(cond, y_t=noise, steps=args.steps, time_input=args.time_input)
             out = ((out.clamp(-1, 1) + 1) / 2).cpu().numpy().astype(np.float16)
             for j, i in enumerate(todo):
                 np.save(f"{args.out}/{names[i]}.npy", out[j])
