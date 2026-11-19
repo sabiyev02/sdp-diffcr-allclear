@@ -1,0 +1,3 @@
+# Already on Google Colab: torch, torchvision, numpy, pandas, scipy, tqdm, pillow, matplotlib
+rasterio
+tensorboardX

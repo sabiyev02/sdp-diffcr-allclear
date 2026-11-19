@@ -1,0 +1,6 @@
+# weights and outputs are not stored in git
+pretrained/*.pth
+experiments/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
