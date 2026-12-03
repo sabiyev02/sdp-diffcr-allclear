@@ -125,42 +125,26 @@ class Network(BaseNetwork):
             y_t=y_t, t=t, clip_denoised=clip_denoised, y_cond=y_cond)
         noise = torch.randn_like(y_t) if any(t>0) else torch.zeros_like(y_t)
         return model_mean + noise * (0.5 * model_log_variance).exp()
-
+    
     @torch.no_grad()
-    def restoration(self, y_cond, y_t=None, y_0=None, mask=None, sample_num=8, steps=20, time_input="t1000"):
-        """time_input: how the noise level is passed to the network while sampling.
-            "t1000": official DiffCR code - DPM-Solver's time index (0..~1000).
-            "gamma": the same quantity used in training (gamma = alpha_bar in (0, 1))."""
+    def restoration(self, y_cond, y_t=None, y_0=None, mask=None, sample_num=8, steps=20):
         b, *_ = y_cond.shape
 
-        assert self.num_timesteps > sample_num, 'num_timesteps must greater than sample_num'
-        sample_inter = (self.num_timesteps//sample_num)
-        
         y_t = default(y_t, lambda: torch.randn_like(y_0))
         ret_arr = y_t
-        # for i in tqdm(reversed(range(0, self.num_timesteps)), desc='sampling loop time step', total=self.num_timesteps):
-        #     t = torch.full((b,), i, device=y_cond.device, dtype=torch.long)
-        #     y_t = self.p_sample(y_t, t, y_cond=y_cond)
-        #     if mask is not None:
-        #         y_t = y_0*(1.-mask) + mask*y_t
-        #     if i % sample_inter == 0:
-        #         ret_arr = torch.cat([ret_arr, y_t], dim=0)
         noise_schedule = NoiseScheduleVP(schedule='discrete', betas=torch.from_numpy(self.betas))
-        if time_input == "t1000":
-            net = self.denoise_fn
-        elif time_input == "gamma":
-            def net(x, t_input):
-                # undo DPM-Solver's conversion to get continuous time, then give the network
-                # alpha_bar(t), which is what it was trained with (see forward()).
-                t_cont = t_input / 1000. + 1. / noise_schedule.total_N
-                gamma = torch.exp(2. * noise_schedule.marginal_log_mean_coeff(t_cont))
-                return self.denoise_fn(x, gamma.view(-1, 1))
-        else:
-            raise ValueError(f"unknown time_input {time_input}")
+
+        # FIX: DPM-Solver gives the model a step index in [0, 999], but during training the
+        # network received the noise level alpha_bar in (0, 1). Convert the index back to alpha_bar.
+        def denoise_with_alpha_bar(x, t_input):
+            t_cont = t_input / 1000. + 1. / noise_schedule.total_N
+            alpha_bar = noise_schedule.marginal_alpha(t_cont) ** 2
+            return self.denoise_fn(x, alpha_bar)
+
         model_fn = model_wrapper(
-            net,
+            denoise_with_alpha_bar,
             noise_schedule,
-            model_type="x_start",  # "noise" or "x_start" or "v" or "score"
+            model_type="x_start",  # the network predicts the clean image y_0
             model_kwargs={},
             guidance_type="classifier-free",
             condition=y_cond,
@@ -168,15 +152,15 @@ class Network(BaseNetwork):
             guidance_scale=1.,
         )
         dpm_solver = DPM_Solver(
-            model_fn, 
-            noise_schedule, 
-            algorithm_type="dpmsolver++", 
+            model_fn,
+            noise_schedule,
+            algorithm_type="dpmsolver++",
             correcting_x0_fn="dynamic_thresholding",
         )
         y_t = dpm_solver.sample(
             y_t,
-            steps=steps, # 10, 12, 15, 20, 25, 50, 100
-            order=min(2, steps),
+            steps=steps,                  # paper's main results use 1 step
+            order=min(2, steps),          # the solver needs steps >= order
             skip_type="time_uniform",
             method="multistep",
             denoise_to_zero=True,
