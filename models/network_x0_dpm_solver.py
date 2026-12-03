@@ -49,6 +49,8 @@ class Network(BaseNetwork):
             from .ours.ours_double_encoder_splitcaCond import UNet
         elif module_name == "ours_double_encoder_splitcaUnet":
             from .ours.ours_double_encoder_splitcaUnet import UNet
+        elif module_name == "sar_crossattn":                      # ← NEW
+            from .ours.nafnet_sar_crossattn import UNet           # ← NEW
         self.denoise_fn = UNet(**unet)
         self.beta_schedule = beta_schedule
 

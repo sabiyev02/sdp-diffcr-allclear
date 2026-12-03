@@ -527,3 +527,165 @@ if __name__=='__main__':
         # print(delta)
         Image.fromarray(((ret['cond_image']*0.5+0.5)*255).permute(1, 2, 0).numpy().astype(np.uint8)).save("cond.png")
         break
+
+
+
+# ---------------------------------------------------------------------------
+# AllClear dataset for DiffCR (with optional Sentinel-1)
+#
+# Paste this whole block at the END of data/dataset.py.
+# Needs:  pip install rasterio
+#
+# It reads AllClear's own metadata JSON (e.g. train_tx3_s2-s1_100pct.json) and
+# the per-ROI .tif files from AllClear's download.py (data_root/<roi_id>/...).
+# Samples whose files are not on disk are skipped, so a partial download works.
+#
+# Returns what DiffCR's Palette model expects:
+#   gt_image   : 3 x H x W            target S2 RGB, in [-1, 1]
+#   cond_image : 9 x H x W            3 cloudy S2 RGB dates          (use_sar=False)
+#                15 x H x W           + 3 S1 dates x (VV, VH)        (use_sar=True)
+#   path       : file name used when saving test outputs
+# ---------------------------------------------------------------------------
+import json
+import random
+from datetime import datetime
+
+try:
+    import rasterio
+    from rasterio.windows import Window
+except ImportError:
+    rasterio = None
+
+
+class AllClearDiffCR(data.Dataset):
+    S2_RGB_BANDS = [4, 3, 2]   # rasterio band numbers (1-based) of B4, B3, B2 in AllClear's 13-band s2_toa
+    S1_BANDS = [1, 2]          # VV, VH
+
+    def __init__(self, data_root, metadata_json, mode='train', use_sar=True,
+                 tx=3, crop_size=256, max_diff_days=2, max_samples=None):
+        if rasterio is None:
+            raise ImportError("AllClearDiffCR needs rasterio: pip install rasterio")
+        self.data_root = data_root
+        self.mode = mode
+        self.use_sar = use_sar
+        self.tx = tx
+        self.crop = crop_size
+        self.max_diff = max_diff_days
+
+        with open(metadata_json) as f:
+            meta = json.load(f)
+
+        # keep only samples that have tx inputs, a target, and all files present locally
+        self.samples = []
+        skipped = 0
+        for key, s in meta.items():
+            roi = s["roi"][0]
+            if len(s.get("s2_toa", [])) != tx or not s.get("target"):
+                skipped += 1
+                continue
+            s2 = [(t, self._local(p, roi)) for t, p in s["s2_toa"]]
+            tgt = [(t, self._local(p, roi)) for t, p in s["target"][:1]]
+            # S1 files are checked even when use_sar=False, so the baseline and the
+            # SAR model always train and test on exactly the same samples
+            s1 = [(t, self._local(p, roi)) for t, p in s.get("s1", [])]
+            files = [p for _, p in s2 + tgt + s1]
+            if not all(os.path.exists(p) for p in files):
+                skipped += 1
+                continue
+            self.samples.append({"id": key, "roi": roi, "s2": s2, "s1": s1, "target": tgt[0]})
+            if max_samples is not None and len(self.samples) >= max_samples:
+                break
+        print(f"[AllClearDiffCR:{mode}] {len(self.samples)} samples usable, {skipped} skipped (missing files)")
+
+    # ---- paths -----------------------------------------------------------
+    def _local(self, fpath, roi):
+        """Map the absolute path stored in AllClear's JSON onto data_root/<roi>/..."""
+        fpath = fpath.replace("\\", "/")
+        marker = f"/{roi}/"
+        if marker in fpath:
+            return os.path.join(self.data_root, fpath[fpath.index(marker) + 1:])
+        return os.path.join(self.data_root, os.path.basename(fpath))
+
+    # ---- reading ---------------------------------------------------------
+    def _read(self, fpath, bands):
+        """Center-crop crop x crop pixels (AllClear tiles have NaN borders)."""
+        with rasterio.open(fpath) as src:
+            off_x = src.width // 2 - self.crop // 2
+            off_y = src.height // 2 - self.crop // 2
+            arr = src.read(bands, window=Window(off_x, off_y, self.crop, self.crop))
+        return torch.from_numpy(arr.astype(np.float32))
+
+    def _s2(self, fpath):
+        img = self._read(fpath, self.S2_RGB_BANDS)
+        img = torch.nan_to_num(img, nan=0.0)
+        img = torch.clamp(img, 0, 10000) / 10000.0          # reflectance, same as AllClear
+        return img * 2 - 1                                  # -> [-1, 1] for diffusion
+
+    def _s1(self, fpath):
+        img = self._read(fpath, self.S1_BANDS)              # dB values
+        nan = torch.isnan(img)
+        img[0] = torch.clamp(img[0] + 25.0, 0, 25.0) / 25.0      # VV: [-25, 0] dB -> [0, 1]  (AllClear default)
+        img[1] = torch.clamp(img[1] + 32.5, 0, 32.5) / 32.5      # VH: [-32.5, 0] dB -> [0, 1]
+        img = img * 2 - 1                                   # -> [-1, 1]
+        img[nan] = 0.0
+        return img
+
+    @staticmethod
+    def _time(t):
+        return datetime.strptime(t, "%Y-%m-%d %H:%M:%S")
+
+    # ---- one sample ------------------------------------------------------
+    def __getitem__(self, index):
+        s = self.samples[index]
+
+        s2_items = sorted(s["s2"], key=lambda x: self._time(x[0]))
+        s2_times = [self._time(t) for t, _ in s2_items]
+        s2_imgs = [self._s2(p) for _, p in s2_items]
+        gt = self._s2(s["target"][1])
+
+        images = s2_imgs + [gt]
+        n_s1_present = 0
+        if self.use_sar:
+            # one S1 slot per S2 date; take the closest S1 within max_diff days; missing slot = zeros
+            slots = [None] * self.tx
+            best = [None] * self.tx
+            for t, p in s["s1"]:
+                diffs = [abs(self._time(t) - st) for st in s2_times]
+                j = int(np.argmin(diffs))
+                if diffs[j].days <= self.max_diff and (best[j] is None or diffs[j] < best[j]):
+                    slots[j], best[j] = p, diffs[j]
+            s1_imgs = []
+            for p in slots:
+                if p is None:
+                    s1_imgs.append(torch.zeros(2, self.crop, self.crop))
+                else:
+                    s1_imgs.append(self._s1(p))
+                    n_s1_present += 1
+            images = images + s1_imgs
+
+        # same random flip / rotation for every image of the sample
+        if self.mode == 'train':
+            k = random.randint(0, 3)
+            flip = random.random() < 0.5
+            out = []
+            for im in images:
+                im = torch.rot90(im, k, dims=(1, 2))
+                if flip:
+                    im = torch.flip(im, dims=(2,))
+                out.append(im)
+            images = out
+
+        s2_imgs, gt = images[:self.tx], images[self.tx]
+        cond = list(s2_imgs)
+        if self.use_sar:
+            cond += images[self.tx + 1:]
+
+        return {
+            'gt_image': gt.contiguous(),                          # 3 x H x W
+            'cond_image': torch.cat(cond, dim=0).contiguous(),    # 9 or 15 x H x W
+            'path': f"{s['roi']}_{s['id']}.png",
+            'n_s1_present': n_s1_present,                         # for analysis only; the model ignores it
+        }
+
+    def __len__(self):
+        return len(self.samples)
