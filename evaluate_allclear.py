@@ -5,12 +5,13 @@ Metrics are computed directly on the model output in reflectance space (0..1),
 not on the saved PNGs (those are contrast-stretched per image for viewing).
 
 Usage (from the project folder):
-    python evaluate_allclear.py -c config/ours_sigmoid.json   --ckpt experiments/<run folder>/checkpoint/200
-    python evaluate_allclear.py -c config/sar_crossattn.json  --ckpt experiments/<run folder>/checkpoint/200
+    python evaluate_allclear.py -c config/exp_baseline.json --ckpt <experiments>/baseline/checkpoint/best
+    python evaluate_allclear.py -c config/exp_crossattn.json --ckpt <experiments>/crossattn/checkpoint/last --steps 5
 
---ckpt is the checkpoint path WITHOUT the "_Network_ema.pth" ending.
-Results go to <run folder>/eval_ep<epoch>_steps<N>/ : metrics.json (averages) and per_sample.csv.
-Needs: pip install scikit-image
+--ckpt is the checkpoint path WITHOUT the "_Network_ema.pth" ending (e.g. .../checkpoint/best or .../checkpoint/25).
+Results go to <model folder>/eval_<tag>_steps<N>/ : metrics.json (averages) and per_sample.csv.
+Metrics: PSNR, SSIM, MAE, RMSE, SAM (on RGB in [0, 1]) and LPIPS (AlexNet, lower is better).
+Needs: pip install scikit-image lpips
 """
 import argparse
 import csv
@@ -19,6 +20,7 @@ import os
 import sys
 import time
 
+import lpips
 import numpy as np
 import torch
 from skimage.metrics import structural_similarity
@@ -86,13 +88,17 @@ def main():
     if missing or unexpected:
         sys.exit(f"Checkpoint does not match the config's network.\n missing: {missing[:5]}\n unexpected: {unexpected[:5]}")
     print(f"loaded {weights}")
+    lpips_fn = lpips.LPIPS(net="alex", verbose=False).to(device).eval()
     net.set_new_noise_schedule(device=device, phase="test")
     net.to(device).eval()
 
     # ---- run ----
     run_dir = os.path.dirname(os.path.dirname(os.path.abspath(args.ckpt)))
-    epoch = os.path.basename(os.path.normpath(args.ckpt))
-    out_dir = os.path.join(run_dir, f"eval_ep{epoch}_steps{args.steps}{'_noema' if args.no_ema else ''}")
+    tag = os.path.basename(os.path.normpath(args.ckpt))                  # "best", "last" or an epoch number
+    epoch = tag
+    if os.path.exists(f"{args.ckpt}.state"):                              # which epoch "best"/"last" is
+        epoch = torch.load(f"{args.ckpt}.state", map_location="cpu").get("epoch", tag)
+    out_dir = os.path.join(run_dir, f"eval_{tag}_steps{args.steps}{'_noema' if args.no_ema else ''}")
     os.makedirs(out_dir, exist_ok=True)
 
     torch.manual_seed(args.seed)
@@ -106,6 +112,8 @@ def main():
             pred, _ = net.restoration(cond, y_0=torch.zeros_like(gt), steps=args.steps)
         to01 = lambda x: ((x.squeeze(0).float().cpu().numpy() + 1) / 2).clip(0, 1)
         m = metrics(to01(pred), to01(gt))
+        with torch.no_grad():                                             # LPIPS wants RGB in [-1, 1]
+            m["LPIPS"] = float(lpips_fn(pred.clamp(-1, 1).float(), gt.float()).item())
         m["sample"] = item["path"]
         m["n_s1_present"] = item["n_s1_present"]
         rows.append(m)
@@ -113,9 +121,9 @@ def main():
             avg = np.mean([r["PSNR"] for r in rows])
             print(f"  {i + 1}/{len(dataset)}  running PSNR {avg:.2f} dB  ({time.time() - t0:.0f}s)")
 
-    keys = ["PSNR", "SSIM", "MAE", "RMSE", "SAM"]
+    keys = ["PSNR", "SSIM", "MAE", "RMSE", "SAM", "LPIPS"]
     summary = {k: float(np.mean([r[k] for r in rows])) for k in keys}
-    summary.update({"n_samples": len(rows), "epoch": epoch, "steps": args.steps, "ema": not args.no_ema,
+    summary.update({"n_samples": len(rows), "epoch": epoch, "checkpoint_tag": tag, "steps": args.steps, "ema": not args.no_ema,
                     "config": args.config, "checkpoint": weights})
 
     with open(os.path.join(out_dir, "metrics.json"), "w") as f:

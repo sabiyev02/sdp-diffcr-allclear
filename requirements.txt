@@ -1,3 +1,6 @@
 # Already on Google Colab: torch, torchvision, numpy, pandas, scipy, tqdm, pillow, matplotlib
 rasterio
+tifffile
 tensorboardX
+scikit-image
+lpips
