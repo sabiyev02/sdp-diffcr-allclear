@@ -9,7 +9,7 @@ Usage (from the project folder):
     python evaluate_allclear.py -c config/sar_crossattn.json  --ckpt experiments/<run folder>/checkpoint/200
 
 --ckpt is the checkpoint path WITHOUT the "_Network_ema.pth" ending.
-Results go to <run folder>/eval_steps<N>/ : metrics.json (averages) and per_sample.csv.
+Results go to <run folder>/eval_ep<epoch>_steps<N>/ : metrics.json (averages) and per_sample.csv.
 Needs: pip install scikit-image
 """
 import argparse
@@ -91,7 +91,8 @@ def main():
 
     # ---- run ----
     run_dir = os.path.dirname(os.path.dirname(os.path.abspath(args.ckpt)))
-    out_dir = os.path.join(run_dir, f"eval_steps{args.steps}{'_noema' if args.no_ema else ''}")
+    epoch = os.path.basename(os.path.normpath(args.ckpt))
+    out_dir = os.path.join(run_dir, f"eval_ep{epoch}_steps{args.steps}{'_noema' if args.no_ema else ''}")
     os.makedirs(out_dir, exist_ok=True)
 
     torch.manual_seed(args.seed)
@@ -114,7 +115,7 @@ def main():
 
     keys = ["PSNR", "SSIM", "MAE", "RMSE", "SAM"]
     summary = {k: float(np.mean([r[k] for r in rows])) for k in keys}
-    summary.update({"n_samples": len(rows), "steps": args.steps, "ema": not args.no_ema,
+    summary.update({"n_samples": len(rows), "epoch": epoch, "steps": args.steps, "ema": not args.no_ema,
                     "config": args.config, "checkpoint": weights})
 
     with open(os.path.join(out_dir, "metrics.json"), "w") as f:
