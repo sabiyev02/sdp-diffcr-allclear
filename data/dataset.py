@@ -600,7 +600,7 @@ class AllClearDiffCR(data.Dataset):
     # ---- paths -----------------------------------------------------------
     def _local(self, fpath, roi):
         """Map the absolute path stored in AllClear's JSON onto data_root/<roi>/..."""
-        fpath = fpath.replace("\\", "/")
+        fpath = "/" + fpath.replace("\\", "/").lstrip("/")   # works for relative and absolute JSON paths
         marker = f"/{roi}/"
         if marker in fpath:
             return os.path.join(self.data_root, fpath[fpath.index(marker) + 1:])
