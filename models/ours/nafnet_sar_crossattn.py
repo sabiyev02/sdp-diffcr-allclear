@@ -262,6 +262,8 @@ class SARCrossAttn(nn.Module):
     from the SAR features fs. The attention map is channel x channel (c x c), so the
     cost does not grow with image size. `scale` starts at zero: at initialization
     this block returns x unchanged, i.e. the network is exactly DiffCR.
+    `avail` (b,) is 1 for samples with at least one SAR image and 0 otherwise:
+    samples without SAR skip the fusion and get exactly the DiffCR features.
     """
     def __init__(self, c, heads=1):
         super().__init__()
@@ -275,23 +277,48 @@ class SARCrossAttn(nn.Module):
         self.temp = nn.Parameter(torch.ones(heads, 1, 1))
         self.scale = nn.Parameter(torch.zeros(1, c, 1, 1))
 
-    def forward(self, x, fs):
+    def forward(self, x, fs, avail=None):
         b, c, h, w = x.shape
         q = self.q(self.norm_x(x)).reshape(b, self.h, c // self.h, h * w)
         k, v = self.kv(self.norm_s(fs)).reshape(b, 2, self.h, c // self.h, h * w).unbind(1)
         q = F.normalize(q, dim=-1)
         k = F.normalize(k, dim=-1)
         attn = (q @ k.transpose(-2, -1) * self.temp).softmax(dim=-1)   # (b, heads, c/h, c/h)
-        out = (attn @ v).reshape(b, c, h, w)
-        return x + self.scale * self.proj(out)
+        out = self.scale * self.proj((attn @ v).reshape(b, c, h, w))
+        if avail is not None:
+            out = out * avail.view(b, 1, 1, 1)
+        return x + out
+
+
+class SARInject(nn.Module):
+    """Early fusion: a 3x3 conv from the SAR channels to the condition features, added
+    to cond_intro's output for the same date. Weights start at exactly zero and there is
+    no bias, so (1) at initialization the network is exactly the pretrained DiffCR, and
+    (2) a missing SAR image (all zeros) always adds exactly zero.
+    Not named "...Conv" on purpose: the repo's init_weights() re-initializes every module
+    whose class name contains "Conv", which would undo the zero initialization.
+    """
+    def __init__(self, c_in, c_out):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(c_out, c_in, 3, 3))
+
+    def forward(self, s):
+        return F.conv2d(s, self.weight, padding=1)
 
 
 class UNet(nn.Module):
-    """DiffCR denoiser + Sentinel-1 branch.
+    """DiffCR denoiser + Sentinel-1, two ways of adding the SAR (set by `fusion`):
 
-    Input channels, in this order (Network.forward already builds [y_cond | y_t]):
-        [ cloudy S2 x 3 dates (3*img_channel) | S1 x n_sar_dates (sar_channel each) | noisy y_t (img_channel) ]
-    So y_cond from the dataset must be: torch.cat([s2_t1, s2_t2, s2_t3, s1_t1, ..., s1_tn]).
+      fusion="crossattn"  separate SAR encoder; at every encoder stage the SAR features Fs are
+                          fused into the denoiser by channel cross-attention (zero-init scale).
+      fusion="early"      no extra encoder; each SAR date is added to the condition encoder's input
+                          features of the same date through a zero-init 3x3 conv (SARInject).
+      fusion="none"       plain DiffCR (SAR channels must not be in the input).
+
+    Input channels, in this order (Network.forward builds [y_cond | y_t]):
+        [ cloudy S2 x n_opt_dates (3 each) | S1 x n_sar_dates (2 each) | noisy y_t (3) ]
+    S1 slot i is the SAR image paired with S2 date i (all zeros when there is none).
+    All parameters that belong to SAR have "sar" in their name (used for their own learning rate).
     """
 
     def __init__(
@@ -305,42 +332,47 @@ class UNet(nn.Module):
         sar_channel=2,
         n_sar_dates=1,
         sar_heads=[1, 1, 2, 4],
+        fusion="crossattn",
     ):
         super().__init__()
+        assert fusion in ("crossattn", "early", "none"), fusion
+        if fusion == "early":
+            assert n_sar_dates == n_opt_dates, "early fusion pairs each SAR date with one S2 date"
+        self.fusion = fusion
         self.img_channel = img_channel
         self.n_opt_dates = n_opt_dates
-        self.sar_channel = sar_channel
-        self.n_sar_dates = n_sar_dates
+        self.sar_channel = sar_channel if fusion != "none" else 0
+        self.n_sar_dates = n_sar_dates if fusion != "none" else 0
 
-        self.intro = nn.Conv2d(in_channels=img_channel, out_channels=width, kernel_size=3, padding=1, stride=1, groups=1,
-                               bias=True)
-        self.cond_intro = nn.Conv2d(in_channels=img_channel, out_channels=width, kernel_size=3, padding=1, stride=1, groups=1,
-                               bias=True)
-        self.sar_intro = nn.Conv2d(in_channels=sar_channel, out_channels=width, kernel_size=3, padding=1, stride=1, groups=1,
-                               bias=True)
-        self.ending = nn.Conv2d(in_channels=width, out_channels=img_channel, kernel_size=3, padding=1, stride=1, groups=1,
-                                bias=True)
+        self.intro = nn.Conv2d(img_channel, width, 3, padding=1, bias=True)
+        self.cond_intro = nn.Conv2d(img_channel, width, 3, padding=1, bias=True)
+        self.ending = nn.Conv2d(width, img_channel, 3, padding=1, bias=True)
+        if fusion == "early":
+            self.cond_intro_sar = SARInject(sar_channel, width)
+        if fusion == "crossattn":
+            self.sar_intro = nn.Conv2d(sar_channel, width, 3, padding=1, bias=True)
 
         self.encoders = nn.ModuleList()
         self.cond_encoders = nn.ModuleList()
-        self.sar_encoders = nn.ModuleList()
-        self.sar_fusions = nn.ModuleList()
         self.decoders = nn.ModuleList()
-        self.middle_blks = nn.ModuleList()
         self.ups = nn.ModuleList()
         self.downs = nn.ModuleList()
         self.cond_downs = nn.ModuleList()
-        self.sar_downs = nn.ModuleList()
+        if fusion == "crossattn":
+            self.sar_encoders = nn.ModuleList()
+            self.sar_fusions = nn.ModuleList()
+            self.sar_downs = nn.ModuleList()
 
         chan = width
         for num, heads in zip(enc_blk_nums, sar_heads):
             self.encoders.append(EmbedSequential(*[NAFBlock(chan) for _ in range(num)]))
             self.cond_encoders.append(nn.Sequential(*[CondNAFBlock(chan) for _ in range(num)]))
-            self.sar_encoders.append(nn.Sequential(*[CondNAFBlock(chan) for _ in range(num)]))
-            self.sar_fusions.append(SARCrossAttn(chan, heads=heads))
             self.downs.append(nn.Conv2d(chan, 2 * chan, 2, 2))
             self.cond_downs.append(nn.Conv2d(chan, 2 * chan, 2, 2))
-            self.sar_downs.append(nn.Conv2d(chan, 2 * chan, 2, 2))
+            if fusion == "crossattn":
+                self.sar_encoders.append(nn.Sequential(*[CondNAFBlock(chan) for _ in range(num)]))
+                self.sar_fusions.append(SARCrossAttn(chan, heads=heads))
+                self.sar_downs.append(nn.Conv2d(chan, 2 * chan, 2, 2))
             chan = chan * 2
 
         self.middle_blks = EmbedSequential(*[NAFBlock(chan) for _ in range(middle_blk_num)])
@@ -366,37 +398,51 @@ class UNet(nn.Module):
         c_sar, n_sar = self.sar_channel, self.n_sar_dates
         n_cond = c_img * n_opt
         n_s1 = c_sar * n_sar
-
-        cond = inp[:, :n_cond]                              # cloudy S2 dates
-        sar = inp[:, n_cond:n_cond + n_s1]                  # S1 dates
-        x = inp[:, n_cond + n_s1:n_cond + n_s1 + c_img]     # noisy y_t
+        expected = n_cond + n_s1 + c_img
+        if inp.shape[1] != expected:
+            raise ValueError(
+                f"UNet (fusion={self.fusion}) got {inp.shape[1]} input channels but expects {expected} "
+                f"({n_opt} optical dates x {c_img} + {n_sar} SAR dates x {c_sar} + {c_img} noisy). "
+                f"Check use_sar in the dataset and n_opt_dates / n_sar_dates / fusion in the config."
+            )
 
         b, _, h, w = inp.shape
-        cond = cond.reshape(b * n_opt, c_img, h, w)         # dates -> batch, shared weights
-        sar = sar.reshape(b * n_sar, c_sar, h, w)
+        cond = inp[:, :n_cond].reshape(b * n_opt, c_img, h, w)    # S2 dates -> batch, shared weights
+        x = inp[:, n_cond + n_s1:]                                 # noisy y_t
 
         x = self.intro(x)
         cond = self.cond_intro(cond)
-        sar = self.sar_intro(sar)
+
+        if self.fusion != "none":
+            sar = inp[:, n_cond:n_cond + n_s1].reshape(b * n_sar, c_sar, h, w)
+            # a SAR slot counts as present if it is not all zeros (the dataset fills missing slots with 0)
+            date_ok = (sar.flatten(1).abs().amax(1) > 0).float().view(b, n_sar)     # (b, n_sar)
+            sample_ok = (date_ok.sum(1) > 0).float()                                 # (b,)
+
+        if self.fusion == "early":
+            cond = cond + self.cond_intro_sar(sar)        # date i of S2 + date i of S1 (zero if missing)
+        elif self.fusion == "crossattn":
+            sar = self.sar_intro(sar)
 
         encs = []
-        for encoder, down, cond_encoder, cond_down, sar_encoder, sar_down, fuse in zip(
-                self.encoders, self.downs, self.cond_encoders, self.cond_downs,
-                self.sar_encoders, self.sar_downs, self.sar_fusions):
+        for i, (encoder, down, cond_encoder, cond_down) in enumerate(
+                zip(self.encoders, self.downs, self.cond_encoders, self.cond_downs)):
             x = encoder(x, t)
             cond = cond_encoder(cond)
-            sar = sar_encoder(sar)
-
             bc, c, hh, ww = cond.shape
-            fc = cond.view(bc // n_opt, n_opt, c, hh, ww).sum(dim=1)    # Fc: sum over S2 dates
-            fs = sar.view(bc // n_opt, n_sar, c, hh, ww).sum(dim=1)     # Fs: sum over S1 dates
+            fc = cond.view(b, n_opt, c, hh, ww).sum(dim=1)              # Fc: sum over S2 dates
+            x = x + fc
 
-            x = fuse(x + fc, fs)                                        # + Fc, then SAR cross-attention
+            if self.fusion == "crossattn":
+                sar = self.sar_encoders[i](sar)
+                feats = sar.view(b, n_sar, c, hh, ww) * date_ok.view(b, n_sar, 1, 1, 1)
+                fs = feats.sum(dim=1)                                    # Fs: sum over PRESENT S1 dates
+                x = self.sar_fusions[i](x, fs, sample_ok)                # no SAR at all -> unchanged
+                sar = self.sar_downs[i](sar)
+
             encs.append(x)
-
             x = down(x)
             cond = cond_down(cond)
-            sar = sar_down(sar)
 
         x = self.middle_blks(x, t)
 
